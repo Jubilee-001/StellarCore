@@ -1,6 +1,8 @@
+import type { RatePreparationFailure } from "@/types/liveRateSource";
 import type { RateEngineFailure } from "@/types/rates";
 
-export type ScheduledRateFailure = RateEngineFailure | Readonly<{
+/** The last form has no source: the run stopped before any was prepared. */
+export type ScheduledRateFailure = RateEngineFailure | RatePreparationFailure | Readonly<{
   phase: "PREPARATION";
   code: "LIVE_RATE_PREPARATION_FAILURE";
 }>;
@@ -23,6 +25,12 @@ export type ScheduledRefreshResult = Readonly<{
     skipped: number;
     suppressed?: number;
     failures: readonly ScheduledRateFailure[];
+    /** Sources not started because the refresh time budget ran out (#904). */
+    skippedForTime?: readonly Readonly<{
+      anchorSlug: string;
+      corridorSlug: string;
+      code: "TIME_BUDGET_EXHAUSTED";
+    }>[];
   }>;
   reputation: Readonly<{
     attempted: number;

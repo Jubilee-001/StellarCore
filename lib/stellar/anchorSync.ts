@@ -1,14 +1,20 @@
 import { AnchorStatus } from "@/app/generated/prisma/enums";
 import { ANCHOR_REGISTRY } from "@/constants/anchors";
+import { recordAnchorCheck } from "@/lib/stellar/anchorCheckRepository";
 import {
   discoverAnchor as discoverRegistryAnchor,
   Sep1DiscoveryError,
   type Sep1ErrorCode,
 } from "@/lib/stellar/sep1";
+import { EXPECTED_PUBLIC_NETWORK_PASSPHRASE } from "@/types/anchor";
+import { toPublishedDetails } from "@/lib/stellar/anchorPublishedDetails";
+import { saveAnchorTransferSettings } from "@/lib/stellar/anchorTransferSettings";
+import { readSep24Info, type Sep24InfoReadResult } from "@/lib/stellar/sep24Info";
 import type {
   AnchorRegistryEntry,
   DiscoveredAnchor,
 } from "@/types/anchor";
+import type { AnchorCheckWriteInput } from "@/types/anchorCheck";
 
 export type PersistedAnchor = Readonly<{
   slug: string;
@@ -24,7 +30,8 @@ export type AnchorSyncFailureCode =
   | Sep1ErrorCode
   | "PERSISTENCE_FAILURE"
   | "STALE_WRITE_REJECTED"
-  | "UNEXPECTED_ERROR";
+  | "UNEXPECTED_ERROR"
+  | "UNEXPECTED_NETWORK";
 
 export type AnchorSyncFailure = Readonly<{
   slug: string;
@@ -46,6 +53,12 @@ export type AnchorSyncDependencies = Readonly<{
   allocateOrder: () => Promise<bigint>;
   persist: (anchor: DiscoveredAnchor, order: bigint) => Promise<PersistedAnchor | null>;
   markDown: (slug: string, order: bigint) => Promise<"MARKED_DOWN" | "NOT_FOUND" | "STALE">;
+  recordCheck?: (record: AnchorCheckWriteInput) => Promise<void>;
+  /** Reads a published SEP-24 /info file (#905). Omitted: not read. */
+  readTransferSettings?: (transferServer: string) => Promise<Sep24InfoReadResult | null>;
+  saveTransferSettings?: (slug: string, result: Sep24InfoReadResult, attemptedAt: Date) => Promise<void>;
+  now?: () => Date;
+  nowMs?: () => number;
 }>;
 
 const ANCHOR_SELECT = {
@@ -63,12 +76,15 @@ export async function persistDiscoveredAnchor(
   order: bigint,
 ): Promise<PersistedAnchor | null> {
   const { db } = await import("@/lib/dbClient");
+  const publishedDetails = JSON.stringify(toPublishedDetails(anchor));
   const affected = await db.$executeRaw`
-    INSERT INTO anchors (slug, name, home_domain, toml_url, seps, is_transfer_capable, status, last_sync_order)
-    VALUES (${anchor.slug}, ${anchor.name}, ${anchor.homeDomain}, ${anchor.tomlUrl}, ${[...anchor.seps]}, ${anchor.isTransferCapable}, 'LIVE'::anchor_status, ${order})
+    INSERT INTO anchors (slug, name, home_domain, toml_url, seps, is_transfer_capable, status, last_sync_order, published_details, published_details_recorded_at)
+    VALUES (${anchor.slug}, ${anchor.name}, ${anchor.homeDomain}, ${anchor.tomlUrl}, ${[...anchor.seps]}, ${anchor.isTransferCapable}, 'LIVE'::anchor_status, ${order}, ${publishedDetails}::jsonb, CURRENT_TIMESTAMP)
     ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name, home_domain = EXCLUDED.home_domain,
       toml_url = EXCLUDED.toml_url, seps = EXCLUDED.seps, is_transfer_capable = EXCLUDED.is_transfer_capable,
-      status = EXCLUDED.status, last_sync_order = EXCLUDED.last_sync_order, updated_at = CURRENT_TIMESTAMP
+      status = EXCLUDED.status, last_sync_order = EXCLUDED.last_sync_order,
+      published_details = EXCLUDED.published_details, published_details_recorded_at = EXCLUDED.published_details_recorded_at,
+      updated_at = CURRENT_TIMESTAMP
     WHERE anchors.last_sync_order < EXCLUDED.last_sync_order
   `;
   if (affected === 0) return null;
@@ -98,25 +114,50 @@ export async function syncAnchorRegistry(
   dependencies: AnchorSyncDependencies = DEFAULT_SYNC_DEPENDENCIES,
 ): Promise<AnchorSyncResult> {
   const order = await dependencies.allocateOrder();
+  const now = dependencies.now ?? (() => new Date());
+  const nowMs = dependencies.nowMs ?? (() => performance.now());
   const successfulSlugs: string[] = [];
   const failures: AnchorSyncFailure[] = [];
 
   for (const entry of entries) {
+    const checkedAt = now();
+    const startedAtMs = nowMs();
     let discovered: DiscoveredAnchor;
 
     try {
       discovered = await dependencies.discover(entry);
     } catch (error) {
+      const durationMs = elapsedMs(startedAtMs, nowMs());
       const code = classifyDiscoveryFailure(error);
+      const isBlockedByPolicy = code === "EGRESS_POLICY";
+      await safelyRecordCheck(dependencies.recordCheck, {
+        anchorSlug: entry.slug,
+        checkedAt,
+        outcome: isBlockedByPolicy ? "NOT_ATTEMPTED" : "FAILED",
+        failureCode: code,
+        durationMs,
+      });
       failures.push(
         Object.freeze({
           slug: entry.slug,
           phase: "DISCOVERY",
           code,
-          statusUpdate:
-            code === "EGRESS_POLICY"
-              ? "NOT_ATTEMPTED"
-              : await safelyMarkDown(entry.slug, order, dependencies.markDown),
+          statusUpdate: isBlockedByPolicy
+            ? "NOT_ATTEMPTED"
+            : await safelyMarkDown(entry.slug, order, dependencies.markDown),
+        }),
+      );
+      continue;
+    }
+
+    const network = (discovered.networkPassphrase ?? "").trim();
+    if (network !== EXPECTED_PUBLIC_NETWORK_PASSPHRASE) {
+      failures.push(
+        Object.freeze({
+          slug: entry.slug,
+          phase: "DISCOVERY",
+          code: "UNEXPECTED_NETWORK",
+          statusUpdate: await safelyMarkDown(entry.slug, order, dependencies.markDown),
         }),
       );
       continue;
@@ -124,7 +165,10 @@ export async function syncAnchorRegistry(
 
     try {
       const persisted = await dependencies.persist(discovered, order);
-      if (persisted) successfulSlugs.push(entry.slug);
+      if (persisted) {
+        successfulSlugs.push(entry.slug);
+        await safelyRecordTransferSettings(dependencies, discovered, now);
+      }
       else failures.push(Object.freeze({ slug: entry.slug, phase: "PERSISTENCE", code: "STALE_WRITE_REJECTED", statusUpdate: "NOT_ATTEMPTED" }));
     } catch {
       failures.push(
@@ -136,6 +180,15 @@ export async function syncAnchorRegistry(
         }),
       );
     }
+
+    const durationMs = elapsedMs(startedAtMs, nowMs());
+    await safelyRecordCheck(dependencies.recordCheck, {
+      anchorSlug: entry.slug,
+      checkedAt,
+      outcome: "SUCCEEDED",
+      failureCode: null,
+      durationMs,
+    });
   }
 
   return Object.freeze({
@@ -152,7 +205,30 @@ const DEFAULT_SYNC_DEPENDENCIES = Object.freeze({
   allocateOrder: allocateAnchorSyncOrder,
   persist: persistDiscoveredAnchor,
   markDown: markAnchorDownIfExists,
+  recordCheck: recordAnchorCheck,
+  readTransferSettings: (server: string) => readSep24Info(server),
+  saveTransferSettings: saveAnchorTransferSettings,
+  now: () => new Date(),
+  nowMs: () => performance.now(),
 }) satisfies AnchorSyncDependencies;
+
+function elapsedMs(startedAtMs: number, endedAtMs: number): number {
+  const delta = endedAtMs - startedAtMs;
+  if (!Number.isFinite(delta) || delta <= 0) return 0;
+  return Math.round(delta);
+}
+
+async function safelyRecordCheck(
+  recordCheck: AnchorSyncDependencies["recordCheck"],
+  input: AnchorCheckWriteInput,
+): Promise<void> {
+  if (!recordCheck) return;
+  try {
+    await recordCheck(Object.freeze(input));
+  } catch {
+    // Failing to persist a check history row must never stop or alter anchor sync.
+  }
+}
 
 function classifyDiscoveryFailure(error: unknown): AnchorSyncFailureCode {
   return error instanceof Sep1DiscoveryError ? error.code : "UNEXPECTED_ERROR";
@@ -183,4 +259,25 @@ function freezePersistedAnchor(anchor: {
     ...anchor,
     seps: Object.freeze([...anchor.seps]),
   });
+}
+
+/**
+ * Reads and saves the anchor's published SEP-24 settings after a successful
+ * sync. Never throws: a failure here does not change the anchor's sync result.
+ */
+async function safelyRecordTransferSettings(
+  dependencies: AnchorSyncDependencies,
+  anchor: DiscoveredAnchor,
+  now: () => Date,
+): Promise<void> {
+  const { readTransferSettings, saveTransferSettings } = dependencies;
+  if (!readTransferSettings || !saveTransferSettings) return;
+  try {
+    const server = anchor.endpoints?.transferServerSep24;
+    if (!server) return;
+    const result = await readTransferSettings(server);
+    if (result) await saveTransferSettings(anchor.slug, result, now());
+  } catch {
+    // Recording published settings is best effort; sync results are unaffected.
+  }
 }

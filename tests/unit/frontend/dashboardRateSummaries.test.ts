@@ -11,7 +11,7 @@ function read(relativePath: string): string {
   return readFileSync(new URL(`../../../${relativePath}`, import.meta.url), "utf8");
 }
 
-const ratePanelSource = read("components/dashboard/RatePanel.tsx");
+const ratePanelSource = read("components/dashboard/RatePanelView.tsx");
 const corridorRateEvidenceSource = read("components/corridors/CorridorRateEvidence.tsx");
 const chartSource = read("components/corridors/CorridorRateHistoryChart.tsx");
 
@@ -41,12 +41,12 @@ describe("Dashboard rate summaries and formatting", () => {
     test("RatePanel applies break-all to observation rate and fee table cells", () => {
       assert.match(
         ratePanelSource,
-        /<td className="[^"]*text-\[var\(--white\)\] break-all">\{observation\.rate\}<\/td>/,
+        /<td className="[^"]*text-\[var\(--white\)\] break-all">\s*\{observation\.rate\}\s*<\/td>/,
         "Rate observation cell must apply break-all for extreme magnitude rate strings",
       );
       assert.match(
         ratePanelSource,
-        /<td className="[^"]*text-\[var\(--muted\)\] break-all">\{observation\.fee\}<\/td>/,
+        /<td className="[^"]*text-\[var\(--muted\)\] break-all">\s*\{observation\.fee\}\s*<\/td>/,
         "Fee observation cell must apply break-all for extreme fee precision strings",
       );
     });

@@ -75,6 +75,39 @@ export function getCanonicalAnchorDetailRecord(): AnchorDetailRecord {
     status: "LIVE" as const,
     seps: Object.freeze([1, 10, 24, 31, 38]),
     corridorCount: 2,
+    publishedDetails: Object.freeze({
+      sourceUrl: "https://zeam.example/.well-known/stellar.toml",
+      recordedAt: new Date("2026-09-30T12:00:00.000Z"),
+      details: Object.freeze({
+        network: "Test SDF Network ; September 2015",
+        endpoints: Object.freeze({
+          transferServerSep24: "https://zeam.example/sep24",
+          webAuthEndpoint: "https://zeam.example/auth",
+          anchorQuoteServer: "https://zeam.example/sep38",
+        }),
+        assets: Object.freeze([
+          Object.freeze({
+            code: "NGNT",
+            issuer: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+          }),
+          Object.freeze({ code: "BRL" }),
+        ]),
+      }),
+    }),
+    publishedTransferSettings: Object.freeze({
+      lastStatus: "recorded",
+      attemptedAt: new Date("2026-09-30T12:00:00.000Z"),
+      recordedAt: new Date("2026-09-30T12:00:00.000Z"),
+      settings: Object.freeze({
+        infoUrl: "https://zeam.example/sep24/info",
+        deposit: Object.freeze([
+          Object.freeze({ asset: "NGNT", enabled: true, minAmount: "1000", maxAmount: "5000000", feeFixed: "100", feePercent: null, feeMinimum: null }),
+        ]),
+        withdraw: Object.freeze([
+          Object.freeze({ asset: "NGNT", enabled: false, minAmount: null, maxAmount: null, feeFixed: null, feePercent: null, feeMinimum: null }),
+        ]),
+      }),
+    }),
     corridors: Object.freeze([
       Object.freeze({
         slug: "ngnt-ng-ngn-ng",

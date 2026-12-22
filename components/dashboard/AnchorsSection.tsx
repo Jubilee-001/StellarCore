@@ -1,23 +1,12 @@
 
+import Link from "next/link";
 import { getAnchorsApiResult, type AnchorsApiDependencies } from "@/lib/api/anchors";
+import type { AnchorsApiResult } from "@/types/api/anchors";
 import { advertisedCapabilities } from "@/lib/stellar/advertisedCapabilities";
+import { anchorStatusPresentation } from "@/lib/stellar/anchors";
 import { SEPS } from "@/constants/seps";
-import type { AnchorsApiResult, PublicAnchorStatus } from "@/types/api/anchors";
 import { Badge } from "@/components/dashboard/Badge";
 import { SectionEmpty, SectionError } from "@/components/dashboard/SectionStates";
-
-function statusPresentation(status: PublicAnchorStatus) {
-  switch (status) {
-    case "LIVE":
-      return { tone: "positive" as const, label: "Synced" };
-    case "DEGRADED":
-      return { tone: "warning" as const, label: "Sync degraded" };
-    case "DOWN":
-      return { tone: "negative" as const, label: "Sync failed" };
-    case "UNKNOWN":
-      return { tone: "neutral" as const, label: "Sync unknown" };
-  }
-}
 
 export async function AnchorsSection({
   dependencies,
@@ -48,7 +37,7 @@ export function AnchorsSectionView({
       {anchors.map((anchor) => {
         const capabilities = advertisedCapabilities(anchor.seps);
         const hasSep38 = capabilities.some(({ sep }) => sep === SEPS.SEP_38);
-        const syncStatus = statusPresentation(anchor.status);
+        const syncStatus = anchorStatusPresentation(anchor.status);
 
         return (
           <article
@@ -58,10 +47,15 @@ export function AnchorsSectionView({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3
-                  className="text-lg text-[var(--white)]"
-                  style={{ fontFamily: "var(--display)" }}
+                  className="text-lg text-[var(--white)] display-font"
                 >
-                  {anchor.name}
+                  <Link
+                    href={`/anchors/${anchor.slug}`}
+                    className="underline underline-offset-4 hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]"
+                    passHref={false}
+                  >
+                    {anchor.name}
+                  </Link>
                 </h3>
                 <p className="mt-1 text-xs text-[var(--muted)]">
                   {anchor.homeDomain}

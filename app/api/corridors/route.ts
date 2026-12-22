@@ -1,20 +1,10 @@
-import { getCorridorsApiResult, type CorridorsApiDependencies } from "@/lib/api/corridors";
-import { publicApiJsonResponse } from "@/lib/api/http";
-import { readPaginationQuery } from "@/lib/api/pagination";
-import { getRateLimiter } from "@/lib/api/rateLimiter";
+import { handleCorridorsRequest } from "@/lib/api/requestHandlers";
+import { withRequestId } from "@/lib/api/requestContext";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(
-  request: Request,
-  dependencies: CorridorsApiDependencies = {},
-): Promise<Response> {
-  const decision = await getRateLimiter().check(request, Date.now());
-  if (!decision.allowed) return decision.response;
-
-  return publicApiJsonResponse(await getCorridorsApiResult(
-    dependencies,
-    readPaginationQuery(new URL(request.url).searchParams),
-  ));
+async function handleGet(request: Request): Promise<Response> {
+  return handleCorridorsRequest(request);
 }
 
+export const GET = withRequestId(handleGet);

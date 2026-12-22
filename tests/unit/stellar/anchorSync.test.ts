@@ -7,7 +7,12 @@ import {
   type AnchorSyncDependencies,
   type PersistedAnchor,
 } from "@/lib/stellar/anchorSync";
-import { Sep1DiscoveryError } from "@/lib/stellar/sep1";
+import {
+  createEgressFetch,
+  EgressPolicyError,
+  type EgressResolver,
+} from "@/lib/stellar/outboundEgress";
+import { discoverAnchor, Sep1DiscoveryError } from "@/lib/stellar/sep1";
 import type {
   AnchorRegistryEntry,
   DiscoveredAnchor,
@@ -149,6 +154,86 @@ test("egress-policy rejection is not recorded as anchor downtime", async () => {
   assert.equal(result.failures[0]?.statusUpdate, "NOT_ATTEMPTED");
 });
 
+/** Syncs one anchor through the real egress policy and SEP-1 client. */
+async function syncThroughEgress(resolver: EgressResolver) {
+  const requested: string[] = [];
+  const marked: string[] = [];
+  const fetcher = createEgressFetch({
+    resolver,
+    request: async (url) => {
+      requested.push(url.hostname);
+      return new Response(
+        'NETWORK_PASSPHRASE = "Public Global Stellar Network ; September 2015"\n'
+          + '[DOCUMENTATION]\nORG_NAME = "MoneyGram"\n',
+      );
+    },
+    logger: () => {},
+  });
+  const result = await syncAnchorRegistry([MONEYGRAM], createDependencies({
+    discover: (entry) => discoverAnchor(entry, { fetcher }),
+    markDown: async (slug) => {
+      marked.push(slug);
+      return "MARKED_DOWN";
+    },
+  }));
+  return { result, requested, marked };
+}
+
+const failsWith = (code: "DNS_FAILURE" | "DNS_TIMEOUT"): EgressResolver =>
+  async (hostname) => { throw new EgressPolicyError(code, hostname); };
+
+for (const [name, resolver] of [
+  ["DNS_FAILURE", failsWith("DNS_FAILURE")],
+  ["DNS_TIMEOUT", failsWith("DNS_TIMEOUT")],
+  ["NO_ADDRESSES", async () => []],
+  ["an unexpected resolver error", async () => { throw new Error("synthetic"); }],
+] as const satisfies readonly (readonly [string, EgressResolver])[]) {
+  test(`a domain that cannot be found marks the anchor down (${name})`, async () => {
+    const { result, requested, marked } = await syncThroughEgress(resolver);
+
+    assert.deepEqual(result.failures, [{
+      slug: "moneygram",
+      phase: "DISCOVERY",
+      code: "DOMAIN_LOOKUP_FAILURE",
+      statusUpdate: "MARKED_DOWN",
+    }]);
+    assert.deepEqual(marked, ["moneygram"]);
+    assert.deepEqual(requested, [], "no request is sent");
+  });
+}
+
+for (const [name, addresses] of [
+  ["a private address", ["10.0.0.1"]],
+  ["a reserved address", ["240.0.0.1"]],
+  ["mixed addresses", ["8.8.8.8", "10.0.0.1"]],
+] as const) {
+  test(`${name} is refused and leaves the anchor status alone`, async () => {
+    const { result, requested, marked } = await syncThroughEgress(
+      async () => addresses.map((address) => ({ address, family: 4 as const })),
+    );
+
+    assert.deepEqual(result.failures, [{
+      slug: "moneygram",
+      phase: "DISCOVERY",
+      code: "EGRESS_POLICY",
+      statusUpdate: "NOT_ATTEMPTED",
+    }]);
+    assert.deepEqual(marked, []);
+    assert.deepEqual(requested, [], "no request is sent");
+  });
+}
+
+test("a domain with a public address is requested and synced", async () => {
+  const { result, requested, marked } = await syncThroughEgress(
+    async () => [{ address: "8.8.8.8", family: 4 }],
+  );
+
+  assert.deepEqual(result.successfulSlugs, ["moneygram"]);
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(requested, [MONEYGRAM.homeDomain]);
+  assert.deepEqual(marked, []);
+});
+
 test("structured failures omit unsafe error details", async () => {
   const dependencies = createDependencies({
     discover: async () => {
@@ -193,6 +278,78 @@ test("late older discovery is rejected after a newer synchronization commits", a
   assert.equal(row?.anchor.name, "New discovery");
   assert.equal(newer.succeeded, 1);
   assert.equal(olderResult.failures[0]?.code, "STALE_WRITE_REJECTED");
+});
+
+test("test network passphrase is refused as a failed sync with UNEXPECTED_NETWORK", async () => {
+  const dependencies = createDependencies({
+    discover: async (entry) =>
+      Object.freeze({
+        ...makeDiscovered(entry),
+        networkPassphrase: "Test SDF Network ; September 2015",
+      }),
+  });
+
+  const result = await syncAnchorRegistry([MONEYGRAM], dependencies);
+
+  assert.equal(result.succeeded, 0);
+  assert.equal(result.failed, 1);
+  assert.deepEqual(result.successfulSlugs, []);
+  assert.deepEqual(result.failures, [
+    {
+      slug: "moneygram",
+      phase: "DISCOVERY",
+      code: "UNEXPECTED_NETWORK",
+      statusUpdate: "NOT_FOUND",
+    },
+  ]);
+});
+
+test("unknown network passphrase is refused as a failed sync with UNEXPECTED_NETWORK", async () => {
+  const dependencies = createDependencies({
+    discover: async (entry) =>
+      Object.freeze({
+        ...makeDiscovered(entry),
+        networkPassphrase: "Some Unknown Network",
+      }),
+  });
+
+  const result = await syncAnchorRegistry([MONEYGRAM], dependencies);
+
+  assert.equal(result.succeeded, 0);
+  assert.equal(result.failed, 1);
+  assert.equal(result.failures[0]?.code, "UNEXPECTED_NETWORK");
+});
+
+test("network passphrase with extra spaces is trimmed before comparison", async () => {
+  const dependencies = createDependencies({
+    discover: async (entry) =>
+      Object.freeze({
+        ...makeDiscovered(entry),
+        networkPassphrase: "  Public Global Stellar Network ; September 2015  ",
+      }),
+  });
+
+  const result = await syncAnchorRegistry([MONEYGRAM], dependencies);
+
+  assert.equal(result.succeeded, 1);
+  assert.equal(result.failed, 0);
+});
+
+test("public network passphrase still synchronizes successfully", async () => {
+  const dependencies = createDependencies({
+    discover: async (entry) =>
+      Object.freeze({
+        ...makeDiscovered(entry),
+        networkPassphrase: "Public Global Stellar Network ; September 2015",
+      }),
+  });
+
+  const result = await syncAnchorRegistry([MONEYGRAM], dependencies);
+
+  assert.equal(result.succeeded, 1);
+  assert.equal(result.failed, 0);
+  assert.deepEqual(result.successfulSlugs, ["moneygram"]);
+  assert.deepEqual(result.failures, []);
 });
 
 test("late older discovery failure cannot downgrade a newer successful synchronization", async () => {

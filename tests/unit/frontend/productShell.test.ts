@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const landingSource = readFileSync(
+const landingPageSource = readFileSync(
   new URL("../../../components/landing/LandingPage.tsx", import.meta.url),
   "utf8",
 );
+const networkMapSource = readFileSync(
+  new URL("../../../components/landing/NetworkMap.tsx", import.meta.url),
+  "utf8",
+);
+const landingAnimationSource = readFileSync(
+  new URL("../../../components/landing/landing-animation.ts", import.meta.url),
+  "utf8",
+);
+const landingSource = [landingPageSource, networkMapSource, landingAnimationSource].join("\n");
 const worldMapGeometrySource = readFileSync(
   new URL("../../../components/landing/worldMapGeometry.ts", import.meta.url),
   "utf8",
@@ -22,12 +31,16 @@ const dashboardSource = readFileSync(
   new URL("../../../app/dashboard/page.tsx", import.meta.url),
   "utf8",
 );
-const anchorsSource = readFileSync(
-  new URL("../../../components/dashboard/AnchorsSection.tsx", import.meta.url),
+const ratePanelSource = readFileSync(
+  new URL("../../../components/dashboard/RatePanelView.tsx", import.meta.url),
   "utf8",
 );
-const ratePanelSource = readFileSync(
-  new URL("../../../components/dashboard/RatePanel.tsx", import.meta.url),
+const corridorSource = readFileSync(
+  new URL("../../../app/corridors/[slug]/page.tsx", import.meta.url),
+  "utf8",
+);
+const coverageSource = readFileSync(
+  new URL("../../../app/insights/rate-history-coverage/page.tsx", import.meta.url),
   "utf8",
 );
 const globalStyles = readFileSync(
@@ -75,8 +88,8 @@ test("landing source contains none of the known transfer-execution positioning",
 test("visible landing calls to action point to their stated destinations", () => {
   assert.match(landingSource, /href="\/dashboard">\s*Inspect the dashboard/);
   assert.match(landingSource, /href="\/dashboard">Open dashboard/);
-  assert.match(landingSource, /href="#evidence-model" aria-label="Scroll to the evidence model"/);
-  assert.match(landingSource, /href="\/api\/anchors">Anchor API/);
+  assert.match(landingSource, /href="#evidence-model">\s*<span>Inspect the model<\/span>/);
+  assert.doesNotMatch(landingSource, /<footer\b/);
 });
 
 test("shared header keeps real home and dashboard navigation available", () => {
@@ -93,7 +106,7 @@ test("dashboard shell retains the four evidence sections and avoids live metadat
   for (const component of [
     "<AnchorsSection />",
     "<CorridorsSection />",
-    "<RatePanel />",
+    "<RatePanel",
     "<ReputationSection />",
   ]) {
     assert.equal(dashboardSource.includes(component), true, `missing ${component}`);
@@ -105,11 +118,30 @@ test("dashboard shell retains the four evidence sections and avoids live metadat
 });
 
 test("successful persisted anchor synchronization is presented as synced, not live availability", () => {
+  const anchorsSource = readFileSync(
+    new URL("../../../lib/stellar/anchors.ts", import.meta.url),
+    "utf8",
+  );
   assert.match(
     anchorsSource,
     /case "LIVE":[\s\S]*?label: "Synced"/,
   );
-  assert.doesNotMatch(anchorsSource, /label=\{anchor\.status\}/);
+  assert.match(
+    anchorsSource,
+    /case "DEGRADED":[\s\S]*?label: "Sync degraded"/,
+  );
+  assert.match(
+    anchorsSource,
+    /case "DOWN":[\s\S]*?label: "Sync failed"/,
+  );
+  assert.match(
+    anchorsSource,
+    /case "UNKNOWN":[\s\S]*?label: "Sync unknown"/,
+  );
+  assert.doesNotMatch(
+    readFileSync(new URL("../../../components/dashboard/AnchorsSection.tsx", import.meta.url), "utf8"),
+    /label=\{anchor\.status\}/,
+  );
   assert.match(dashboardSource, /Status describes persisted synchronization state/);
   assert.match(dashboardSource, /not current operation or availability/);
 });
@@ -132,7 +164,7 @@ test("the pinned evidence cards pass beneath a dedicated readable glass layer", 
 });
 
 test("custom cursor suppression remains scoped to the landing page", () => {
-  assert.match(globalStyles, /\.landing-page,\s*\.landing-page a\s*\{\s*cursor:\s*none;/);
+  assert.match(globalStyles, /\.landing-page\.landing-animations-ready,\s*\.landing-page\.landing-animations-ready a\s*\{\s*cursor:\s*none;/);
   assert.doesNotMatch(globalStyles, /(?:^|\})\s*(?:html|body|\*|a)\s*\{[^}]*cursor:\s*none;/m);
 });
 
@@ -167,4 +199,23 @@ test("evidence ticker hides duplicate loop items from screen readers with aria-h
   );
   assert.doesNotMatch(landingSource, /const stream = \[\.\.\.INSPECTION_AREAS/);
 });
+
+test("corridor page renders shared anchor status wording instead of raw status values", () => {
+  assert.match(corridorSource, /anchorStatusPresentation\(anchor\.status\)/);
+  assert.doesNotMatch(corridorSource, /\{anchor\.status\}/);
+});
+
+test("corridor page never renders raw LIVE, DEGRADED, DOWN, or UNKNOWN status values", () => {
+  assert.doesNotMatch(corridorSource, /"LIVE"/);
+  assert.doesNotMatch(corridorSource, /"DEGRADED"/);
+  assert.doesNotMatch(corridorSource, /"DOWN"/);
+  assert.doesNotMatch(corridorSource, /"UNKNOWN"/);
+});
+
+test("coverage page states the active gap limit and avoids claiming anchor uptime", () => {
+  assert.match(coverageSource, /Effective gap limit/);
+  assert.match(coverageSource, /synchronization cadence, not anchor uptime/);
+  assert.match(coverageSource, /hour late/);
+});
+
 

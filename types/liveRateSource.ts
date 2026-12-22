@@ -1,4 +1,6 @@
-import type { RateCandidate, RateEngineResult } from "@/types/rates";
+import type { RateCandidate, RateEngineFailure, RateEngineResult,
+  RateEngineSkippedSource,
+} from "@/types/rates";
 import type { Sep38AssetIdentifier } from "@/types/sep38";
 
 export type ReviewedLiveRateSource = Readonly<{
@@ -14,6 +16,21 @@ export type ReviewedLiveRateSource = Readonly<{
 
 export type PreparedLiveRateCandidate = RateCandidate & Readonly<{
   quoteServer: string;
+}>;
+
+/** A reviewed source that could not be prepared, named without remote detail. */
+export type RatePreparationFailure = Readonly<{
+  anchorSlug: string;
+  corridorSlug: string;
+  phase: "PREPARATION";
+  code: string;
+}>;
+
+export type PreparedLiveRateSources = Readonly<{
+  candidates: readonly PreparedLiveRateCandidate[];
+  failures: readonly RatePreparationFailure[];
+  /** Sources not prepared because the refresh time budget ran out (#904). */
+  skippedSources?: readonly RateEngineSkippedSource[];
 }>;
 
 export type SafeLiveRateRunSummary = Readonly<{
@@ -32,6 +49,6 @@ export type SafeLiveRateRunSummary = Readonly<{
     rate: string;
     capturedAt: string;
   }>[];
-  failures: RateEngineResult["failures"];
+  failures: readonly (RateEngineFailure | RatePreparationFailure)[];
   skippedSources: RateEngineResult["skippedSources"];
 }>;

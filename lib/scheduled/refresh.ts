@@ -4,6 +4,7 @@ import {
   type ReputationEvaluationRunSummary,
 } from "@/lib/reputation/run";
 import { classifyPermanentScheduledFailure } from "@/lib/scheduled/suppression";
+import { TIME_BUDGET_EXHAUSTED } from "@/lib/scheduled/timeBudget";
 import {
   PRISMA_SUPPRESSION_REPOSITORY,
   type SuppressionRepository,
@@ -24,8 +25,9 @@ export type ScheduledRefreshDependencies = Readonly<{
 /**
  * Executes one scheduler cycle. Rate ingestion intentionally precedes reputation
  * evaluation so the evaluation can use observations written in the same run.
- * A rate preparation failure is isolated; a fatal reputation-run failure reaches
- * the HTTP boundary as a safe 500 response.
+ * A source that cannot be prepared is reported on its own, and a failure of the
+ * whole rate run is isolated from reputation evaluation. A fatal reputation-run
+ * failure reaches the HTTP boundary as a safe 500 response.
  */
 export async function runScheduledRefresh(
   dependencies: ScheduledRefreshDependencies = DEFAULT_DEPENDENCIES,
@@ -37,11 +39,9 @@ export async function runScheduledRefresh(
 
   try {
     const summary = await dependencies.snapshotRates();
-    await recordPermanentFailures(
-      summary,
-      dependencies.suppressions ?? PRISMA_SUPPRESSION_REPOSITORY,
-      startedAt,
-    );
+    const suppressions = dependencies.suppressions ?? PRISMA_SUPPRESSION_REPOSITORY;
+    await recordPermanentFailures(summary, suppressions, startedAt);
+    await clearFailureCountsAfterSuccess(summary, suppressions);
     rates = toScheduledRates(summary);
   } catch {
     rates = preparationFailure();
@@ -76,6 +76,13 @@ const DEFAULT_DEPENDENCIES = Object.freeze({
 }) satisfies ScheduledRefreshDependencies;
 
 function toScheduledRates(summary: SafeLiveRateRunSummary): ScheduledRefreshResult["rates"] {
+  const skippedForTime = summary.skippedSources
+    .filter((source) => source.reason === TIME_BUDGET_EXHAUSTED)
+    .map((source) => Object.freeze({
+      anchorSlug: source.anchorSlug,
+      corridorSlug: source.corridorSlug,
+      code: TIME_BUDGET_EXHAUSTED,
+    }));
   return Object.freeze({
     attempted: summary.totalAttempted,
     succeeded: summary.succeeded,
@@ -85,6 +92,7 @@ function toScheduledRates(summary: SafeLiveRateRunSummary): ScheduledRefreshResu
       ? { suppressed: summary.suppressed }
       : {}),
     failures: Object.freeze(summary.failures.map((failure) => Object.freeze({ ...failure }))),
+    ...(skippedForTime.length > 0 ? { skippedForTime: Object.freeze(skippedForTime) } : {}),
   });
 }
 
@@ -105,6 +113,36 @@ async function recordPermanentFailures(
       failurePhase: failure.phase,
       observedAt,
     });
+  }
+}
+
+/**
+ * A source that captured a rate is no longer failing, so its consecutive-failure
+ * count starts again from zero. Only persisted captures count: a timeout or
+ * network error produces no capture and therefore neither adds to nor clears the
+ * count. Saving the reset is best effort; if it fails the captured rates are
+ * still reported and the next success tries again.
+ */
+async function clearFailureCountsAfterSuccess(
+  summary: SafeLiveRateRunSummary,
+  repository: SuppressionRepository,
+): Promise<void> {
+  const seen = new Set<string>();
+
+  for (const snapshot of summary.snapshots) {
+    const key = `${snapshot.anchorSlug}\0${snapshot.corridorSlug}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    try {
+      await repository.recordSuccess({
+        anchorSlug: snapshot.anchorSlug,
+        corridorSlug: snapshot.corridorSlug,
+      });
+    } catch {
+      // Intentionally silent: the error may carry database details, and the
+      // reset is retried on the source's next successful capture.
+    }
   }
 }
 

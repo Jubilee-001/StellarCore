@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   audit:
     name: audit browser security headers
@@ -92,3 +96,5 @@ jobs:
 
           curl -sS -D /tmp/api-headers -o /tmp/api-body http://127.0.0.1:3010/api/csp-smoke || true
           ! grep -qi '^content-security-policy:' /tmp/api-headers
+          grep -qi '^x-content-type-options: nosniff' /tmp/api-headers
+          grep -qi '^referrer-policy: strict-origin-when-cross-origin' /tmp/api-headers

@@ -40,7 +40,8 @@ Rules for operators:
   identity and refuses to rewrite a different existing identity.
 - Application runtimes hold read privilege on the stamp only; the migration
   revokes write access from `PUBLIC`, so a compromised runtime cannot re-label
-  its database to make itself match.
+  its database to make itself match. This does not restrict the table's owner:
+  a runtime that connects with the owner's credential can still write to it.
 - Allowed pairings are equality only: production→production, preview→preview,
   development→development, test→test, ci→ci. Test and CI runtimes additionally
   can never hold evidence data, regardless of stamp.
@@ -172,8 +173,53 @@ Running a migration:
 
 The workflow never prints the secret and adds no environment-dumping debug
 steps. `DATABASE_URL` is the only secret it consumes; it does not use the
-Vercel CLI, Vercel tokens, `CRON_SECRET`, `POSTGRES_URL`, or
-`PRISMA_DATABASE_URL`.
+Vercel CLI, Vercel tokens, `POSTGRES_URL`, or `PRISMA_DATABASE_URL`. The stamp
+step also sets `STELLARCORE_ENVIRONMENT` and a placeholder `CRON_SECRET`,
+because the shared database client validates the whole production configuration.
+The placeholder is not a secret and authenticates nothing.
+
+### Prisma Postgres refuses the environment migration
+
+Prisma Postgres does not let its users grant or revoke privileges. On a Prisma
+Postgres database that has never had these migrations, `prisma migrate deploy`
+stops at the last line of `20260929000000_add_database_environment`:
+
+```text
+ERROR: restricted superuser cannot grant or revoke privileges
+```
+
+The table is created, but Prisma records the migration as failed and blocks
+later ones. The refused line only removes access that PostgreSQL does not give
+to `PUBLIC` by default, so the database is safe without it. The migration file is
+left unchanged because it has already been applied to other databases.
+
+To recover, use the direct connection string and stop if any result differs:
+
+1. Take a backup with `pg_dump`, as described in
+   [backup-and-restore.md](backup-and-restore.md).
+2. Confirm that `database_environment` exists and is empty, with the columns
+   `id`, `environment` and `stamped_at`, and the constraints
+   `database_environment_pkey`, `database_environment_singleton` and
+   `database_environment_environment_allowed`.
+3. Confirm that no access was granted. This must return no rows:
+
+   ```sql
+   SELECT privilege_type
+   FROM pg_class, aclexplode(relacl)
+   WHERE oid = 'public.database_environment'::regclass AND grantee = 0;
+   ```
+
+4. Mark only that migration as applied:
+
+   ```bash
+   npx prisma migrate resolve --applied 20260929000000_add_database_environment
+   ```
+
+5. Run the **Deploy production migrations** workflow again. It applies the
+   remaining migrations and stamps the database.
+
+Never edit `_prisma_migrations` by hand, and never use `prisma migrate reset` on
+a database that holds evidence.
 
 ## Preview policy
 
@@ -216,8 +262,9 @@ loads `prisma.config.ts`, and that configuration resolves `DATABASE_URL`;
 without the secret the install step fails with `PrismaConfigEnvError` before
 the bootstrap runs. The secret stays scoped to those two steps rather than the
 whole workflow, and is never printed. `DATABASE_URL` is the only secret the
-workflow consumes; it does not use the Vercel CLI, Vercel tokens, `CRON_SECRET`,
-`POSTGRES_URL`, or `PRISMA_DATABASE_URL`.
+workflow consumes; it does not use the Vercel CLI, Vercel tokens, `POSTGRES_URL`,
+or `PRISMA_DATABASE_URL`. Like the migration workflow, it sets
+`STELLARCORE_ENVIRONMENT` and a placeholder `CRON_SECRET`.
 
 Running the bootstrap:
 
@@ -234,7 +281,31 @@ Running the bootstrap:
 6. Only then continue to the application deployment and scheduled refresh
    described below.
 
+## Uptime monitoring
+
+Point uptime monitors at `GET /api/health`. It returns `{"status":"ok"}` when
+the app can reach its database and HTTP 503 with `{"status":"unavailable"}` when
+it cannot, within about 2 seconds. It is rate limited like other public routes,
+so poll at a modest interval (for example once a minute). See
+[the API reference](api-reference.md#get-apihealth).
+
 ## Scheduler
+
+### Refresh time limits (#904)
+
+All values are in `lib/scheduled/timeBudget.ts`:
+
+| Setting | Value | Meaning |
+|---|---|---|
+| `REFRESH_MAX_DURATION_SECONDS` | 60 | The refresh route's `maxDuration`, within the Vercel Hobby limit. |
+| `RATE_CAPTURE_BUDGET_MS` | 35,000 | Time rate capture may use, leaving the rest for suppression bookkeeping and reputation evaluation. |
+| `MIN_TIME_TO_START_SOURCE_MS` | 10,000 | A new source starts only while at least this much of the capture budget remains (one outbound request's time limit). |
+
+When the budget runs low, StellarCore stops starting new sources, still
+evaluates reputation, and returns a summary. Sources not started are listed in
+`rates.skippedForTime` with the code `TIME_BUDGET_EXHAUSTED`. They are counted as
+skipped, not failed, so they never count toward permanent suppression. A request
+already in progress is never cut off, so a capture is saved whole or not at all.
 
 ### Cron secret rotation
 
@@ -312,6 +383,13 @@ capacity and cannot create a fresh observation. Public latest-rate aggregation
 also excludes a suppressed source's previously persisted observation, so a
 suppressed source cannot satisfy fresh-source or median requirements.
 
+The count is of failures **in a row**. A successful capture of a source that is
+still active resets its count to zero, so scattered failures never add up to a
+suppression. Timeouts and network errors neither add to the count nor reset it.
+A success never reactivates a source that is already suppressed; only the
+reviewed reactivation below does. If saving the reset fails, the captured rates
+are still reported and the next success tries again.
+
 Suppression records contain only stable source identity, bounded failure
 classification, timestamps, state, and reactivation audit metadata. They do
 not store raw upstream payloads, credentials, or exception messages.
@@ -330,3 +408,17 @@ npm run suppression:reactivate
 The command resets the suppression counter/state only. It never deletes,
 rewrites, or fabricates evidence. The source is eligible for the next scheduled
 run, where normal validation and quote handling apply again.
+
+## Summary
+
+> Moved from the project README (#898) so the README stays short.
+
+
+StellarCore targets Vercel Node.js functions with managed PostgreSQL and Prisma ORM. The full staged deployment procedure is in this guide; it does not provision or deploy infrastructure.
+
+- Use Node.js 22.x and `npm run build`; existing `postinstall` generates Prisma Client.
+- Set server-only `DATABASE_URL` and `CRON_SECRET`; `DIRECT_URL` is not used.
+- Apply tracked migrations only through the manual **Deploy production migrations** GitHub Actions workflow (`.github/workflows/deploy-production-migrations.yml`, `workflow_dispatch` only), which runs `npx prisma migrate deploy` — never ordinary Vercel builds or previews. See this guide.
+- Synchronize the reviewed registry through the manual **Bootstrap production registry** GitHub Actions workflow (`.github/workflows/bootstrap-production-registry.yml`, `workflow_dispatch` only), which runs `npm run bootstrap:registry` once after migration and before the first refresh; it is idempotent and may be re-run after a reviewed registry change. See this guide.
+- The Hobby-compatible Vercel Cron calls the authenticated refresh route daily at `0 0 * * *`.
+- Keep production database and cron secrets out of preview deployments until isolated preview infrastructure exists.
